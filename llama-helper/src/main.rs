@@ -13,6 +13,8 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::token::logit_bias::LlamaLogitBias;
+use llama_cpp_2::token::LlamaToken;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -269,11 +271,94 @@ fn calculate_gpu_layers(
             (layers as f32 / model_layers as f32) * 100.0
         );
     } else {
-        eprintln!("✅ Full offload possible ({} layers)", layers);
+        // fork (meetily-sv): model_layers is only a size-based guess (33), but e.g. Gemma 4 12B has 48
+        // blocks, so returning it left 16 layers on the CPU. When everything fits, ask for all layers;
+        // llama.cpp clamps n_gpu_layers to the model's real count.
+        eprintln!("✅ Full offload possible (all layers)");
+        return ALL_GPU_LAYERS;
     }
 
     layers
 }
+
+/// fork (meetily-sv): reads the `tokenizer.ggml.suppress_tokens` array straight from a GGUF header.
+/// llama.cpp does not expose array metadata through `llama_model_meta_val_str`, so the header is
+/// walked here (every other key/value is skipped). Returns an empty list if the key is absent.
+fn read_gguf_suppress_tokens<R: std::io::Read>(mut r: R) -> std::io::Result<Vec<i32>> {
+    use std::io::{Error, ErrorKind};
+    fn u32_(r: &mut impl std::io::Read) -> std::io::Result<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64_(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn skip(r: &mut impl std::io::Read, n: u64) -> std::io::Result<()> {
+        let mut limited = std::io::Read::take(&mut *r, n);
+        let copied = std::io::copy(&mut limited, &mut std::io::sink())?;
+        if copied == n { Ok(()) } else { Err(ErrorKind::UnexpectedEof.into()) }
+    }
+    fn scalar_size(t: u32) -> Option<u64> {
+        match t {
+            0 | 1 | 7 => Some(1),   // u8, i8, bool
+            2 | 3 => Some(2),       // u16, i16
+            4 | 5 | 6 => Some(4),   // u32, i32, f32
+            10 | 11 | 12 => Some(8), // u64, i64, f64
+            _ => None,
+        }
+    }
+    fn skip_value(r: &mut impl std::io::Read, t: u32) -> std::io::Result<()> {
+        if let Some(n) = scalar_size(t) {
+            return skip(r, n);
+        }
+        match t {
+            8 => {
+                let n = u64_(r)?;
+                skip(r, n)
+            }
+            9 => {
+                let et = u32_(r)?;
+                let n = u64_(r)?;
+                match scalar_size(et) {
+                    Some(size) => skip(r, size * n),
+                    None => (0..n).try_for_each(|_| skip_value(r, et)),
+                }
+            }
+            _ => Err(Error::new(ErrorKind::InvalidData, format!("unknown GGUF type {t}"))),
+        }
+    }
+
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        return Err(Error::new(ErrorKind::InvalidData, "not a GGUF file"));
+    }
+    let _version = u32_(&mut r)?;
+    let _n_tensors = u64_(&mut r)?;
+    let n_kv = u64_(&mut r)?;
+    for _ in 0..n_kv {
+        let key_len = u64_(&mut r)?;
+        let mut key = vec![0u8; key_len as usize];
+        r.read_exact(&mut key)?;
+        let t = u32_(&mut r)?;
+        if key == b"tokenizer.ggml.suppress_tokens" && t == 9 {
+            let et = u32_(&mut r)?;
+            let n = u64_(&mut r)?;
+            if et != 5 && et != 4 {
+                return Err(Error::new(ErrorKind::InvalidData, "suppress_tokens is not an int32 array"));
+            }
+            return (0..n).map(|_| u32_(&mut r).map(|v| v as i32)).collect();
+        }
+        skip_value(&mut r, t)?;
+    }
+    Ok(Vec::new())
+}
+
+/// n_gpu_layers value meaning "every layer"; llama.cpp clamps it to the model's layer count.
+const ALL_GPU_LAYERS: u32 = 999;
 
 /// Get default GPU layer count with smart detection
 fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
@@ -431,43 +516,47 @@ impl ModelState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u32;
-        let sampler = if sampling.temperature <= 0.0 {
-            if sampling.uses_penalties() {
-                LlamaSampler::chain_simple([
-                    LlamaSampler::penalties(
-                        vocab.n_tokens(),
-                        sampling.penalty_last_n,
-                        sampling.repeat_penalty,
-                        sampling.frequency_penalty,
-                        sampling.presence_penalty,
-                    ),
-                    LlamaSampler::greedy(),
-                ])
-            } else {
-                LlamaSampler::chain_simple([LlamaSampler::greedy()])
-            }
-        } else if sampling.uses_penalties() {
-            LlamaSampler::chain_simple([
-                LlamaSampler::penalties(
-                    vocab.n_tokens(),
-                    sampling.penalty_last_n,
-                    sampling.repeat_penalty,
-                    sampling.frequency_penalty,
-                    sampling.presence_penalty,
-                ),
-                LlamaSampler::top_k(sampling.top_k),
-                LlamaSampler::top_p(sampling.top_p, 1),
-                LlamaSampler::temp(sampling.temperature),
-                LlamaSampler::dist(seed),
-            ])
+        // fork (meetily-sv): honour the GGUF's tokenizer.ggml.suppress_tokens. Gemma 4 lists its
+        // <audio|>/<image|> markers there; without this they were sampled mid-word in summaries.
+        let mut chain: Vec<LlamaSampler> = Vec::new();
+        let suppressed = self
+            .model_path
+            .as_ref()
+            .map(|path| {
+                std::fs::File::open(path)
+                    .and_then(|f| read_gguf_suppress_tokens(std::io::BufReader::new(f)))
+                    .unwrap_or_else(|e| {
+                        eprintln!("⚠️ Could not read suppress_tokens from GGUF: {e}");
+                        Vec::new()
+                    })
+            })
+            .unwrap_or_default();
+        if !suppressed.is_empty() {
+            eprintln!("🚫 Suppressing tokens from GGUF metadata: {:?}", suppressed);
+            let biases: Vec<LlamaLogitBias> = suppressed
+                .iter()
+                .map(|&id| LlamaLogitBias::new(LlamaToken::new(id), f32::NEG_INFINITY))
+                .collect();
+            chain.push(LlamaSampler::logit_bias(vocab.n_tokens(), &biases));
+        }
+        if sampling.uses_penalties() {
+            chain.push(LlamaSampler::penalties(
+                vocab.n_tokens(),
+                sampling.penalty_last_n,
+                sampling.repeat_penalty,
+                sampling.frequency_penalty,
+                sampling.presence_penalty,
+            ));
+        }
+        if sampling.temperature <= 0.0 {
+            chain.push(LlamaSampler::greedy());
         } else {
-            LlamaSampler::chain_simple([
-                LlamaSampler::top_k(sampling.top_k),
-                LlamaSampler::top_p(sampling.top_p, 1),
-                LlamaSampler::temp(sampling.temperature),
-                LlamaSampler::dist(seed),
-            ])
-        };
+            chain.push(LlamaSampler::top_k(sampling.top_k));
+            chain.push(LlamaSampler::top_p(sampling.top_p, 1));
+            chain.push(LlamaSampler::temp(sampling.temperature));
+            chain.push(LlamaSampler::dist(seed));
+        }
+        let sampler = LlamaSampler::chain_simple(chain);
         let mut sampler = pin!(sampler);
 
         loop {
@@ -689,6 +778,61 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gguf_with(kvs: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((kvs.len() as u64).to_le_bytes());
+        for (key, typed_value) in kvs {
+            b.extend((key.len() as u64).to_le_bytes());
+            b.extend(key.as_bytes());
+            b.extend(typed_value);
+        }
+        b
+    }
+
+    fn string_value(s: &str) -> Vec<u8> {
+        let mut v = 8u32.to_le_bytes().to_vec();
+        v.extend((s.len() as u64).to_le_bytes());
+        v.extend(s.as_bytes());
+        v
+    }
+
+    fn i32_array(items: &[i32]) -> Vec<u8> {
+        let mut v = 9u32.to_le_bytes().to_vec();
+        v.extend(5u32.to_le_bytes());
+        v.extend((items.len() as u64).to_le_bytes());
+        items.iter().for_each(|i| v.extend(i.to_le_bytes()));
+        v
+    }
+
+    #[test]
+    fn reads_suppress_tokens_after_skipping_other_keys() {
+        let mut string_array = 9u32.to_le_bytes().to_vec();
+        string_array.extend(8u32.to_le_bytes());
+        string_array.extend(2u64.to_le_bytes());
+        for s in ["<pad>", "<audio|>"] {
+            string_array.extend((s.len() as u64).to_le_bytes());
+            string_array.extend(s.as_bytes());
+        }
+        let mut u32_value = 4u32.to_le_bytes().to_vec();
+        u32_value.extend(48u32.to_le_bytes());
+        let file = gguf_with(&[
+            ("general.architecture", string_value("gemma4")),
+            ("gemma4.block_count", u32_value),
+            ("tokenizer.ggml.tokens", string_array),
+            ("tokenizer.ggml.suppress_tokens", i32_array(&[258883, 258882])),
+        ]);
+        assert_eq!(read_gguf_suppress_tokens(&file[..]).unwrap(), vec![258883, 258882]);
+    }
+
+    #[test]
+    fn missing_suppress_tokens_gives_empty_list() {
+        let file = gguf_with(&[("general.architecture", string_value("qwen35"))]);
+        assert!(read_gguf_suppress_tokens(&file[..]).unwrap().is_empty());
+        assert!(read_gguf_suppress_tokens(&b"NOPE"[..]).is_err());
+    }
 
     #[test]
     fn generate_request_defaults_penalties_when_omitted() {

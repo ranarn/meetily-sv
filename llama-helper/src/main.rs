@@ -323,7 +323,12 @@ fn read_gguf_suppress_tokens<R: std::io::Read>(mut r: R) -> std::io::Result<Vec<
                 let et = u32_(r)?;
                 let n = u64_(r)?;
                 match scalar_size(et) {
-                    Some(size) => skip(r, size * n),
+                    Some(size) => skip(
+                        r,
+                        size.checked_mul(n).ok_or_else(|| {
+                            Error::new(ErrorKind::InvalidData, "GGUF array size overflow")
+                        })?,
+                    ),
                     None => (0..n).try_for_each(|_| skip_value(r, et)),
                 }
             }
@@ -339,8 +344,14 @@ fn read_gguf_suppress_tokens<R: std::io::Read>(mut r: R) -> std::io::Result<Vec<
     let _version = u32_(&mut r)?;
     let _n_tensors = u64_(&mut r)?;
     let n_kv = u64_(&mut r)?;
+    // Untrusted file: bound every length before allocating.
+    const MAX_KEY_LEN: u64 = 4096;
+    const MAX_SUPPRESS_TOKENS: u64 = 4096;
     for _ in 0..n_kv {
         let key_len = u64_(&mut r)?;
+        if key_len > MAX_KEY_LEN {
+            return Err(Error::new(ErrorKind::InvalidData, "GGUF key too long"));
+        }
         let mut key = vec![0u8; key_len as usize];
         r.read_exact(&mut key)?;
         let t = u32_(&mut r)?;
@@ -350,7 +361,17 @@ fn read_gguf_suppress_tokens<R: std::io::Read>(mut r: R) -> std::io::Result<Vec<
             if et != 5 && et != 4 {
                 return Err(Error::new(ErrorKind::InvalidData, "suppress_tokens is not an int32 array"));
             }
-            return (0..n).map(|_| u32_(&mut r).map(|v| v as i32)).collect();
+            if n > MAX_SUPPRESS_TOKENS {
+                return Err(Error::new(ErrorKind::InvalidData, "suppress_tokens list too long"));
+            }
+            return (0..n)
+                .map(|_| {
+                    let v = u32_(&mut r)?;
+                    i32::try_from(v).map_err(|_| {
+                        Error::new(ErrorKind::InvalidData, "suppress_tokens id out of range")
+                    })
+                })
+                .collect();
         }
         skip_value(&mut r, t)?;
     }
@@ -531,6 +552,18 @@ impl ModelState {
                     })
             })
             .unwrap_or_default();
+        // Only ids inside the vocabulary may reach llama.cpp's logit-bias sampler.
+        let n_vocab = vocab.n_tokens();
+        let suppressed: Vec<i32> = suppressed
+            .into_iter()
+            .filter(|&id| {
+                let ok = id >= 0 && id < n_vocab;
+                if !ok {
+                    eprintln!("⚠️ Ignoring suppress_tokens id {id} outside vocab (n_vocab={n_vocab})");
+                }
+                ok
+            })
+            .collect();
         if !suppressed.is_empty() {
             eprintln!("🚫 Suppressing tokens from GGUF metadata: {:?}", suppressed);
             let biases: Vec<LlamaLogitBias> = suppressed
@@ -825,6 +858,32 @@ mod tests {
             ("tokenizer.ggml.suppress_tokens", i32_array(&[258883, 258882])),
         ]);
         assert_eq!(read_gguf_suppress_tokens(&file[..]).unwrap(), vec![258883, 258882]);
+    }
+
+    #[test]
+    fn rejects_hostile_gguf_headers() {
+        // Oversized key length must fail before allocating.
+        let mut huge_key = b"GGUF".to_vec();
+        huge_key.extend(3u32.to_le_bytes());
+        huge_key.extend(0u64.to_le_bytes());
+        huge_key.extend(1u64.to_le_bytes());
+        huge_key.extend(u64::MAX.to_le_bytes());
+        assert!(read_gguf_suppress_tokens(&huge_key[..]).is_err());
+
+        // Token id that does not fit in i32 is rejected.
+        let mut bad_id = 9u32.to_le_bytes().to_vec();
+        bad_id.extend(4u32.to_le_bytes());
+        bad_id.extend(1u64.to_le_bytes());
+        bad_id.extend(u32::MAX.to_le_bytes());
+        let file = gguf_with(&[("tokenizer.ggml.suppress_tokens", bad_id)]);
+        assert!(read_gguf_suppress_tokens(&file[..]).is_err());
+
+        // Array whose byte size overflows u64 is rejected, not wrapped.
+        let mut overflow = 9u32.to_le_bytes().to_vec();
+        overflow.extend(10u32.to_le_bytes());
+        overflow.extend(u64::MAX.to_le_bytes());
+        let file = gguf_with(&[("some.array", overflow)]);
+        assert!(read_gguf_suppress_tokens(&file[..]).is_err());
     }
 
     #[test]

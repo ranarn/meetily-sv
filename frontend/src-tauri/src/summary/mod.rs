@@ -39,6 +39,8 @@ pub mod service;
 pub mod summary_engine;
 pub mod template_commands;
 pub mod templates;
+#[cfg(test)]
+mod sv_summary_ab; // fork: manual Swedish summary A/B harness (ignored test)
 
 // Re-export Tauri commands (with their generated __cmd__ variants)
 pub use commands::{

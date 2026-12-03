@@ -1,0 +1,27 @@
+{
+  "name": "Mötesanteckningar (svenska)",
+  "description": "Standardmall för svenska möten: sammanfattning, beslut, åtgärdspunkter och diskussion, med svenska rubriker.",
+  "sections": [
+    {
+      "title": "Sammanfattning",
+      "instruction": "Skriv en kort sammanfattning av hela mötet i ett stycke.",
+      "format": "paragraph"
+    },
+    {
+      "title": "Beslut",
+      "instruction": "Lista de viktigaste besluten som fattades under mötet.",
+      "format": "list"
+    },
+    {
+      "title": "Åtgärdspunkter",
+      "instruction": "Lista alla tilldelade uppgifter med ansvarig och deadline. Ange alltid referens till transkriptsegment och tidsstämpel i tabellen.",
+      "format": "list",
+      "item_format": "| **Ansvarig** | Uppgift | Deadline | Referens i transkriptet | Tidsstämpel |\n| --- | --- | --- | --- | --- |"
+    },
+    {
+      "title": "Diskussion",
+      "instruction": "Sammanfatta de viktigaste diskussionsämnena, argumenten och insikterna.",
+      "format": "paragraph"
+    }
+  ]
+}

@@ -79,6 +79,27 @@ fn should_retry_chunk_failure(
 const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
 
+// fork (meetily-sv): Swedish summaries are written directly in Swedish instead of the upstream
+// English pass + translation. Small models lose detail and names in the extra translation hop.
+fn direct_summary_language(summary_language: Option<&str>) -> Option<&'static str> {
+    summary_language
+        .and_then(language_name_from_code)
+        .filter(|name| *name == "Swedish")
+}
+
+// fork (meetily-sv): swaps the English-only instruction for a direct target-language one.
+fn apply_direct_summary_language(prompt: String, direct_language: Option<&str>) -> String {
+    match direct_language {
+        Some(language) => prompt.replace(
+            ENGLISH_BASE_SUMMARY_INSTRUCTION,
+            &format!(
+                "**Write the summary/report in {language}, including every heading and section title from the template; do not write in English.**"
+            ),
+        ),
+        None => prompt,
+    }
+}
+
 fn resolve_cached_english<'a>(
     cached: Option<&'a str>,
     summary_language: Option<&str>,
@@ -387,6 +408,8 @@ pub(crate) async fn generate_meeting_summary(
     info!("Starting summary generation with provider: {:?}, model: {}", provider, model_name);
 
     let total_tokens = rough_token_count(text);
+    let direct_language = direct_summary_language(summary_language); // fork (meetily-sv)
+    let cached_english = cached_english.filter(|_| direct_language.is_none()); // fork: English cache unused
     let (mut english_markdown, successful_chunk_count, mut reasoning_stripped) =
         if let Some(cached) = resolve_cached_english(cached_english, summary_language) {
             info!("✓ Using cached English summary ({} chars), skipping pass 1", cached.len());
@@ -406,7 +429,7 @@ pub(crate) async fn generate_meeting_summary(
                     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
                         return Err("Summary generation was cancelled".to_string());
                     }
-                    let prompt = build_chunk_summary_user_prompt(chunk);
+                    let prompt = apply_direct_summary_language(build_chunk_summary_user_prompt(chunk), direct_language);
                     for attempt in 1..=MAX_CHUNK_ATTEMPTS {
                         let result = match generate_summary(
                             client, provider, model_name, api_key, "You are an expert meeting summarizer.",
@@ -469,7 +492,7 @@ pub(crate) async fn generate_meeting_summary(
                 content_to_summarize = if chunk_summaries.len() == 1 {
                     chunk_summaries.remove(0)
                 } else {
-                    let prompt = build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n"));
+                    let prompt = apply_direct_summary_language(build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n")), direct_language);
                     let completion = generate_summary(
                         client, provider, model_name, api_key,
                         "You are an expert at synthesizing meeting summaries.", &prompt,
@@ -488,18 +511,17 @@ pub(crate) async fn generate_meeting_summary(
             }
 
             info!("Generating final markdown report with template: {}", template_id);
-            let final_system_prompt = build_final_report_system_prompt(
+            let final_system_prompt = apply_direct_summary_language(build_final_report_system_prompt(
                 &template.to_section_instructions(),
                 &template.to_markdown_structure(),
-            );
+            ), direct_language);
             let mut final_user_prompt =
                 format!("<transcript_chunks>\n{content_to_summarize}\n</transcript_chunks>\n");
             if !custom_prompt.is_empty() {
                 final_user_prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
                 final_user_prompt.push_str(custom_prompt);
                 final_user_prompt.push_str("\n</user_context>");
-            }
-            let completion = generate_summary(
+            }            let completion = generate_summary(
                 client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
                 ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
                 app_data_dir, cancellation_token,
@@ -510,6 +532,18 @@ pub(crate) async fn generate_meeting_summary(
             require_visible_markdown("Final summary", &cleaned)?;
             (cleaned.markdown, successful_chunk_count, stage_reasoning_stripped)
         };
+
+    // fork (meetily-sv): a direct-language summary is final. It is also stored as the "base" cache
+    // (service.rs requires one); a later switch to a third language translates from it.
+    if direct_language.is_some() {
+        return Ok(GeneratedMeetingSummary {
+            final_markdown: english_markdown.clone(),
+            english_markdown,
+            successful_chunk_count,
+            reasoning_stripped,
+            normalization_fallback: false,
+        });
+    }
 
     let (final_markdown, normalization_fallback) =
         match resolve_final_language_action(summary_language, detected_transcript_language) {
@@ -913,5 +947,40 @@ mod tests {
         assert_eq!(cleaned.markdown, markdown);
         assert!(!cleaned.reasoning_stripped);
         assert_eq!(clean_llm_markdown_detailed(markdown).markdown, markdown);
+    }
+}
+
+// fork (meetily-sv): direct Swedish summaries.
+#[cfg(test)]
+mod sv_direct_language_tests {
+    use super::*;
+
+    #[test]
+    fn only_swedish_is_summarised_directly() {
+        assert_eq!(direct_summary_language(Some("sv")), Some("Swedish"));
+        assert_eq!(direct_summary_language(Some("sv-SE")), Some("Swedish"));
+        assert_eq!(direct_summary_language(Some("en")), None);
+        assert_eq!(direct_summary_language(Some("de")), None);
+        assert_eq!(direct_summary_language(None), None);
+    }
+
+    #[test]
+    fn swedish_replaces_the_english_instruction_in_every_prompt() {
+        let prompts = [
+            build_chunk_summary_user_prompt("chunk"),
+            build_combine_summary_user_prompt("summaries"),
+            build_final_report_system_prompt("instructions", "# Template"),
+        ];
+        for prompt in prompts {
+            let swedish = apply_direct_summary_language(prompt, Some("Swedish"));
+            assert!(!swedish.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
+            assert!(swedish.contains("in Swedish"));
+        }
+    }
+
+    #[test]
+    fn other_languages_keep_the_upstream_prompt() {
+        let prompt = build_chunk_summary_user_prompt("chunk");
+        assert_eq!(apply_direct_summary_language(prompt.clone(), None), prompt);
     }
 }

@@ -45,9 +45,9 @@ are noise. Whisper already runs at ~22x real time, so speed is not a bottleneck.
 **Decision: leave beam 2 and flash attention off.**
 
 Caveats: read single-speaker speech, clips up to ~20 s; not meetings. Beam size may matter more on noisy
-multi-speaker audio; that was not tested. FLEURS data lives outside the repo in `D:\sv-bench` (not tracked).
+multi-speaker audio; that was not tested. FLEURS data lives in the repo folder `sv-bench\` (excluded via `.git/info/exclude`, never committed).
 
-Reproduce: build with `CARGO_TARGET_DIR=D:\t2` inside vcvars64 + Ninja (see `scripts/sv/build-app.ps1` for the
+Reproduce: build inside vcvars64 + Ninja with a short target path (see `scripts/sv/build-env.ps1` for the
 environment), then
 `whisper-bench.exe --model <ggml>.bin --dir <wav dir> --list <names.txt> --out hyp.tsv --lang sv --beam 2 --flash 0`
 and `python -I scripts/sv/wer.py ref.tsv hyp.tsv`.

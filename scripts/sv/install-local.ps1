@@ -1,9 +1,11 @@
 # Copies the built app (exe + sidecars + DLLs + templates) from the Cargo target dir to a stable run folder,
 # so rebuilds never touch the copy you actually run. Refuses to overwrite while the app is running.
-# Usage: pwsh scripts/sv/install-local.ps1 [-TargetDir D:\t] [-RunDir D:\meetily-sv-release\app]
-param([string]$TargetDir = 'D:\t', [string]$RunDir = 'D:\meetily-sv-release\app')
+# Usage: pwsh scripts/sv/install-local.ps1 [-RunDir <repo>\target\app]
+param([string]$RunDir)
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\build-env.ps1"
+if (-not $RunDir) { $RunDir = Join-Path $TargetDir 'app' }
 $src = Join-Path $TargetDir 'release'
 $busy = Get-Process meetily, llama-helper, ffmpeg -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$RunDir\*" }
 if ($busy) { Write-Output "STATUS install blocked: close the app first"; exit 2 }

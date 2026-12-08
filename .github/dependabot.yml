@@ -1,10 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: "cargo"
-    directories:
-      - "/"
-      - "/frontend/src-tauri"
-      - "/llama-helper"
+    directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
